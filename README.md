@@ -27,6 +27,10 @@ An AI Life OS that distills your behavioral data into long-term memory and injec
 > It is a curated snapshot of the SYNC codebase, published to demonstrate architecture and engineering decisions. Environment files, deployment configuration, and work-in-progress branches are excluded, so it will not run as-is without your own credentials and a Supabase project.
 > Last refreshed from the main branch as of late November 2026.
 
+> [!IMPORTANT]
+> **This repository was re-created on 2026-12-12 because of personal information.**
+> A file in the first snapshot (August 2026) contained personal information. To remove it completely, the original repository was deleted and created again under the same name. The commit history was rewritten without that file only; the code and documents are otherwise unchanged.
+
 ---
 
 ## Contents
@@ -433,6 +437,10 @@ Stated plainly, because a showcase that hides its gaps is less useful than one t
 > **본 저장소는 코드 쇼케이스입니다.**
 > SYNC 코드베이스에서 아키텍처와 엔지니어링 판단을 보여주는 부분을 선별해 공개했습니다. 환경 파일, 배포 설정, 작업 중인 브랜치는 제외되어 있어 자체 키와 Supabase 프로젝트 없이는 그대로 실행되지 않습니다.
 > 2026년 11월 말 main 브랜치 기준입니다.
+
+> [!IMPORTANT]
+> **개인정보 때문에 2026-12-12에 저장소를 새로 만들었습니다.**
+> 첫 스냅샷(2026년 8월)의 파일 하나에 개인정보가 들어 있었습니다. 이를 완전히 지우려고 기존 저장소를 삭제하고 같은 이름으로 다시 만들었습니다. 커밋 이력은 그 파일만 빼고 다시 썼으며, 나머지 코드와 문서는 그대로입니다.
 
 ---
 
