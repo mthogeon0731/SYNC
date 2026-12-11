@@ -1,10 +1,8 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
 import Providers from "./providers";
+// Pretendard 가변 글꼴 self-host — 화면에 쓰인 글자 범위(unicode-range)의 woff2만 받는다
+import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
 import "./globals.css";
-
-const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
-const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
 
 export const metadata: Metadata = {
   title: "Sync OS",
@@ -13,8 +11,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="ko" className={`${geistSans.variable} ${geistMono.variable} antialiased`}>
-      <body className="bg-[#12141C] font-sans">
+    <html lang="ko" className="antialiased" suppressHydrationWarning>
+      <body>
         <Providers>
           {children}
         </Providers>

@@ -4,7 +4,7 @@ tenacity 라이브러리 기반. 일시적인 네트워크 오류 시
 자동으로 최대 3회 재시도하고, 재시도 간격은 지수적으로 증가합니다.
 
 적용 대상:
-- OpenAI API (429 Too Many Requests, 502 Bad Gateway, 503 Service Unavailable)
+- OpenAI API (429 Too Many Requests, 5xx, 연결·타임아웃 오류 — 400/401/404 등 영구 오류는 즉시 실패)
 - Serper API (네트워크 오류)
 
 사용법:
@@ -88,10 +88,14 @@ def _make_retry(
 
 # ── 공개 데코레이터 ────────────────────────────────────────────────
 def _openai_retryable_exceptions() -> tuple[type[Exception], ...]:
-    """재시도 대상 OpenAI 예외 목록."""
+    """재시도 대상 OpenAI 예외 목록.
+
+    APIStatusError(모든 HTTP 오류의 기반)를 넣으면 4xx까지 3회 호출 후 늦게 실패하므로
+    일시 오류(연결·타임아웃, 429, 5xx)만 지정한다.
+    """
     try:
-        from openai import APIConnectionError, APIStatusError, RateLimitError  # type: ignore
-        return (APIConnectionError, RateLimitError, APIStatusError)
+        from openai import APIConnectionError, InternalServerError, RateLimitError  # type: ignore
+        return (APIConnectionError, RateLimitError, InternalServerError)
     except ImportError:
         return (Exception,)
 

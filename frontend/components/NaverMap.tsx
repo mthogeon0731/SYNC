@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNaverMaps } from "@/components/NaverMapProvider";
 
 declare global {
   interface Window {
     naver: {
       maps: {
-        Map: new (el: HTMLElement, opts: object) => object;
+        Map: new (el: HTMLElement, opts: object) => { destroy?: () => void };
         LatLng: new (lat: number, lng: number) => object;
         Marker: new (opts: object) => void;
         Service: {
@@ -52,6 +52,8 @@ export default function NaverMap({
 }: Props) {
   const state = useNaverMaps();
   const containerRef = useRef<HTMLDivElement>(null);
+  // 지오코딩 결과가 없던 질의 — 질의가 바뀌면 자연히 불일치하므로 따로 초기화하지 않는다
+  const [failedQuery, setFailedQuery] = useState<string | null>(null);
 
   const addressCbRef = useRef(onAddressResolved);
   const coordsCbRef  = useRef(onGeocodeSuccess);
@@ -61,24 +63,31 @@ export default function NaverMap({
   });
 
   useEffect(() => {
-    if (state !== "ready" || !containerRef.current) return;
+    const el = containerRef.current;
+    if (state !== "ready" || !el) return;
 
     const query = address || locationName;
     if (!query) return;
 
     const { naver } = window;
+    // 질의가 바뀌거나 언마운트된 뒤 늦게 온 응답은 버린다(오래된 좌표가 저장되지 않도록)
+    let cancelled = false;
+    let map: { destroy?: () => void } | null = null;
 
     naver.maps.Service.geocode({ query }, (status, response) => {
-      if (status !== naver.maps.Service.Status.OK) return;
+      if (cancelled) return;
 
-      const result = response.v2.addresses[0];
-      if (!result || !containerRef.current) return;
+      const result = status === naver.maps.Service.Status.OK ? response.v2.addresses[0] : undefined;
+      if (!result) {
+        setFailedQuery(query);
+        return;
+      }
 
       const lat = parseFloat(result.y);
       const lng = parseFloat(result.x);
       const latlng = new naver.maps.LatLng(lat, lng);
 
-      const map = new naver.maps.Map(containerRef.current, {
+      map = new naver.maps.Map(el, {
         center: latlng,
         zoom: 16,
       });
@@ -94,25 +103,22 @@ export default function NaverMap({
     });
 
     return () => {
-      if (containerRef.current) containerRef.current.innerHTML = "";
+      cancelled = true;
+      map?.destroy?.();
+      el.innerHTML = "";
     };
   }, [state, address, locationName]);
 
   const query = address || locationName;
 
-  if (!query) {
-    return (
-      <div className={`flex flex-col items-center justify-center text-slate-400 ${className}`}>
-        <span className="text-2xl mb-1">📍</span>
-        <span className="text-sm font-semibold">위치 정보 없음</span>
-      </div>
-    );
-  }
+  // 장소가 없으면 그리지 않는다 — 모달이 '장소가 없어…' 문장으로 대신 알린다
+  if (!query) return null;
 
-  if (state === "error") {
+  // SDK 오류이거나 지오코딩 결과가 0건·오류면 빈 지도 박스 대신 질의 문자열을 보여 준다
+  if (state === "error" || failedQuery === query) {
     return (
-      <div className={`flex items-center justify-center text-slate-400 ${className}`}>
-        <span className="text-sm font-semibold">{query}</span>
+      <div className={`flex items-center justify-center px-4 text-center text-[13px] text-fg-4 ${className}`}>
+        {query}
       </div>
     );
   }

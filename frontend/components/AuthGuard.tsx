@@ -14,15 +14,8 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     }
   }, [session, loading, router]);
 
-  if (loading) {
-    return (
-      <div className="flex h-screen w-full items-center justify-center bg-[#12141C]">
-        <div className="w-5 h-5 rounded-full border-2 border-[#5EBFB5] border-t-transparent animate-spin" />
-      </div>
-    );
-  }
-
-  if (!session) return null;
+  // 세션을 읽는 동안은 빈 배경만 둔다 — 시안은 반복 애니메이션(스피너)을 쓰지 않는다
+  if (loading || !session) return null;
 
   return <>{children}</>;
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { authFetch } from "@/lib/authFetch";
+import { authFetch, API_BASE } from "@/lib/authFetch";
 import { TransitInfoCache } from "@/types/schedule";
 
 export type TransportMode = "walk" | "transit" | "drive";
@@ -15,7 +15,8 @@ export interface MobilityData {
   preferred_mode: TransportMode  | null;
 }
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// Tmap 3종이 모두 실패하면 전부 null — 이런 결과는 캐시로 저장·사용하지 않고 다시 계산
+const hasRoute = (d: TransitInfoCache | MobilityData) => !!(d.walking || d.transit || d.driving);
 
 export function useMobility(
   destCoords: { lat: number; lng: number } | null,
@@ -29,10 +30,12 @@ export function useMobility(
   const [data, setData]         = useState<MobilityData | null>(cachedData as MobilityData ?? null);
   const [loading, setLoading]   = useState(false);
   const [gpsError, setGpsError] = useState(false);
+  // '권한 허용'을 누르면 위치 요청을 다시 보낸다(브라우저가 권한을 다시 묻게)
+  const [attempt, setAttempt]   = useState(0);
 
   useEffect(() => {
     // STEP A: 캐시 적중 — API 호출 없이 즉시 렌더링
-    if (cachedData) {
+    if (cachedData && hasRoute(cachedData)) {
       setData(cachedData as MobilityData);
       setLoading(false);
       return;
@@ -45,12 +48,15 @@ export function useMobility(
       return;
     }
 
+    // 좌표가 바뀌면 이전 요청 결과를 버림 — 늦게 온 이전 목적지 응답이 화면·DB 캐시를 덮어쓰지 않도록
+    let cancelled = false;
     setLoading(true);
     setData(null);
     setGpsError(false);
 
     navigator.geolocation.getCurrentPosition(
       async ({ coords }) => {
+        if (cancelled) return;
         try {
           const res = await authFetch(`${API_BASE}/api/navigation`, {
             method: "POST",
@@ -64,22 +70,26 @@ export function useMobility(
           });
           if (res.ok) {
             const result: MobilityData = await res.json();
+            if (cancelled) return;
             setData(result);
-            // API 결과를 즉시 DB에 캐싱
-            onSaveCache?.(result as TransitInfoCache);
+            // API 결과를 즉시 DB에 캐싱 (유효한 경로가 하나라도 있을 때만 — 실패 결과가 영구 캐시되지 않도록)
+            if (hasRoute(result)) onSaveCache?.(result as TransitInfoCache);
           }
         } catch {
           // 네트워크 오류 → 조용히 실패
         } finally {
-          setLoading(false);
+          if (!cancelled) setLoading(false);
         }
       },
-      () => { setLoading(false); setGpsError(true); },
+      () => { if (cancelled) return; setLoading(false); setGpsError(true); },
       { timeout: 6000, maximumAge: 60_000 },
     );
-  // !!cachedData: null→데이터 전환 시 재실행, 좌표 변경 시 재실행
+    return () => { cancelled = true; };
+  // !!cachedData: null→데이터 전환 시 재실행, 좌표 변경 시 재실행, attempt: 위치 권한 재시도
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [destCoords?.lat, destCoords?.lng, !!cachedData]);
+  }, [destCoords?.lat, destCoords?.lng, !!cachedData, attempt]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
   const logChoice = useCallback(async (mode: TransportMode) => {
     try {
@@ -93,5 +103,5 @@ export function useMobility(
     }
   }, []);
 
-  return { data, loading, logChoice, gpsError };
+  return { data, loading, logChoice, gpsError, retry };
 }

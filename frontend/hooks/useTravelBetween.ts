@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Schedule } from "@/types/schedule";
-import { authFetch } from "@/lib/authFetch";
+import { authFetch, API_BASE } from "@/lib/authFetch";
 
 export interface TravelBlock {
   mode:     string;   // "walk" | "transit" | "drive"
@@ -12,8 +12,6 @@ export interface TravelBlock {
 
 // Key = 도착 일정의 id — 해당 일정 앞에 이 블록을 표시
 export type TravelMap = Record<string, TravelBlock | null>;
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export function useTravelBetween(sortedSchedules: Schedule[]): TravelMap {
   const [travelMap, setTravelMap] = useState<TravelMap>({});
@@ -33,7 +31,7 @@ export function useTravelBetween(sortedSchedules: Schedule[]): TravelMap {
 
   // 쌍의 실질적 변화를 감지하는 key — 좌표·시간 변경 시에만 API 재호출
   const pairsKey = useMemo(
-    () => pairs.map(p => `${p.from.id}→${p.to.id}@${p.to.hour}`).join("|"),
+    () => pairs.map(p => `${p.from.id}@${p.from.destLat},${p.from.destLng}→${p.to.id}@${p.to.destLat},${p.to.destLng}@${p.to.hour}`).join("|"),
     [pairs],
   );
 

@@ -16,6 +16,8 @@ import asyncio
 import logging
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Awaitable, Callable
 
 import httpx
 
@@ -105,14 +107,14 @@ async def geocode_with_naver(
         res.raise_for_status()
         addresses = res.json().get("addresses", [])
         if not addresses:
-            logger.info("Naver 지오코딩 결과 없음 | query=%s", query)
+            logger.info("Naver 지오코딩 결과 없음")
             return None
         first = addresses[0]
         coords = Coords(lat=float(first["y"]), lng=float(first["x"]))
         road_addr: str = first.get("roadAddress") or first.get("jibunAddress") or query
         return coords, road_addr
     except Exception as exc:
-        logger.warning("Naver 지오코딩 실패 | query=%s error=%s", query, exc)
+        logger.warning("Naver 지오코딩 실패 | error=%s", type(exc).__name__)
         return None
 
 
@@ -144,7 +146,7 @@ async def geocode_with_kakao(
         res.raise_for_status()
         documents = res.json().get("documents", [])
         if not documents:
-            logger.info("Kakao 지오코딩 결과 없음 | query=%s", query)
+            logger.info("Kakao 지오코딩 결과 없음")
             return None
         first = documents[0]
         coords = Coords(lat=float(first["y"]), lng=float(first["x"]))
@@ -155,7 +157,7 @@ async def geocode_with_kakao(
         )
         return coords, road_addr
     except Exception as exc:
-        logger.warning("Kakao 지오코딩 실패 | query=%s error=%s", query, exc)
+        logger.warning("Kakao 지오코딩 실패 | error=%s", type(exc).__name__)
         return None
 
 
@@ -184,35 +186,55 @@ async def geocode_with_nominatim(
         res.raise_for_status()
         results = res.json()
         if not results:
-            logger.info("Nominatim 결과 없음 | query=%s", query)
+            logger.info("Nominatim 결과 없음")
             return None
         first = results[0]
         coords = Coords(lat=float(first["lat"]), lng=float(first["lon"]))
         return coords, first.get("display_name", query)
     except Exception as exc:
-        logger.warning("Nominatim 지오코딩 실패 | query=%s error=%s", query, exc)
+        logger.warning("Nominatim 지오코딩 실패 | error=%s", type(exc).__name__)
         return None
 
 
-# ── Main orchestrator ─────────────────────────────────────────────────────────
+# ── 이동 시간 캐시 (Tmap 호출 바로 앞단) ──────────────────────────────────────
 
-async def build_mobility_plan(
+_CACHE_TTL = timedelta(days=7)          # 세 수단을 모두 받은 결과
+# 일부 수단만 받은 결과 — 가까워서 대중교통 경로가 없는 정상 경우와 일시 실패를 구분할 수 없어 짧게 둔다
+_CACHE_TTL_PARTIAL = timedelta(days=1)
+
+
+async def _travel_times(
     http: httpx.AsyncClient,
     *,
     origin: Coords,
     destination: Coords,
     tmap_api_key: str,
-    mode_history: list[str],
-) -> MobilityPlan:
-    """3개 이동 수단 병렬 계산 → 선호도 기반 정렬된 MobilityPlan 반환.
+    cache,
+    may_fetch: Callable[[], Awaitable[bool]] | None = None,
+) -> dict[str, dict | None]:
+    """수단별 원본 결과 {walk, transit, drive} (없는 수단은 None).
 
-    Args:
-        http:          공유 AsyncClient (커넥션 풀 재사용)
-        origin:        사용자 현재 위치 (GPS)
-        destination:   목적지 좌표
-        tmap_api_key:  SKT Tmap API 인증 키
-        mode_history:  최근 N건 선택 이력 ["transit", "transit", "drive", ...]
+    같은 좌표 쌍(소수 4자리 ≈ 11m 반올림)은 캐시에서 읽고 Tmap을 부르지 않는다.
+    세 수단이 모두 실패한 결과는 저장하지 않는다(실패가 굳지 않게).
+    캐시 조회·저장이 실패하면(테이블 미적용 포함) 캐시 없이 Tmap 결과를 그대로 쓴다.
+    may_fetch가 있으면 캐시에 없을 때만 물어보고, False면 Tmap을 부르지 않는다(호출자의 사용 한도).
     """
+    key = f"{origin.lat:.4f},{origin.lng:.4f}>{destination.lat:.4f},{destination.lng:.4f}"
+
+    if cache is not None:
+        try:
+            hit = await cache.get_travel_times(route_key=key)
+        except Exception as exc:
+            # 예외 메시지에 좌표(route_key)가 담길 수 있어 종류만 남긴다
+            logger.warning("이동 시간 캐시 조회 실패 — Tmap 직접 호출 | %s", type(exc).__name__)
+            hit = None
+        if hit:
+            return {mode: hit.get(mode) for mode in _MODE_META}
+
+    # 한도는 Tmap을 실제로 부를 때만 센다 — 캐시에서 읽은 요청까지 세면 평소 화면 이동만으로 한도가 찬다
+    if may_fetch is not None and not await may_fetch():
+        return {mode: None for mode in _MODE_META}
+
     common = dict(
         api_key=tmap_api_key,
         origin_lat=origin.lat,
@@ -234,9 +256,51 @@ async def build_mobility_plan(
         "drive":   drive_r   if isinstance(drive_r,   dict) else None,
     }
 
+    found = sum(1 for v in raw.values() if v)
+    if cache is not None and found:
+        ttl = _CACHE_TTL if found == len(raw) else _CACHE_TTL_PARTIAL
+        try:
+            await cache.upsert_travel_times(
+                route_key=key, modes=raw, expires_at=datetime.now(timezone.utc) + ttl,
+            )
+        except Exception as exc:
+            logger.warning("이동 시간 캐시 저장 실패 | %s", type(exc).__name__)
+
+    return raw
+
+
+# ── Main orchestrator ─────────────────────────────────────────────────────────
+
+async def build_mobility_plan(
+    http: httpx.AsyncClient,
+    *,
+    origin: Coords,
+    destination: Coords,
+    tmap_api_key: str,
+    mode_history: list[str],
+    cache=None,
+    may_fetch: Callable[[], Awaitable[bool]] | None = None,
+) -> MobilityPlan:
+    """3개 이동 수단 병렬 계산 → 선호도 기반 정렬된 MobilityPlan 반환.
+
+    Args:
+        http:          공유 AsyncClient (커넥션 풀 재사용)
+        origin:        사용자 현재 위치 (GPS)
+        destination:   목적지 좌표
+        tmap_api_key:  SKT Tmap API 인증 키
+        mode_history:  최근 N건 선택 이력 ["transit", "transit", "drive", ...]
+        cache:         이동 시간 캐시 저장소 (get_travel_times / upsert_travel_times). None이면 매번 Tmap 호출
+        may_fetch:     캐시에 없어 Tmap을 불러야 할 때만 호출되는 한도 확인. False면 카드 없는 계획을 돌려준다
+    """
+    raw = await _travel_times(
+        http, origin=origin, destination=destination, tmap_api_key=tmap_api_key, cache=cache, may_fetch=may_fetch,
+    )
+
+    # 선호 수단은 사용자 이력에 따라 달라지므로 캐시하지 않고 요청마다 고른다
+    valid = {k: v["minutes"] for k, v in raw.items() if v}
     preferred = determine_preferred_mode(mode_history)
-    if preferred is None:
-        valid = {k: v["minutes"] for k, v in raw.items() if v}
+    # 이력상 선호 수단의 결과가 없으면(API 실패·미탐색) 없는 카드를 가리키지 않도록 가장 빠른 수단으로 폴백
+    if preferred not in valid:
         preferred = min(valid, key=lambda k: valid[k]) if valid else None
 
     cards: list[RouteCard] = []
@@ -257,7 +321,8 @@ async def build_mobility_plan(
 
     cards.sort(key=lambda c: (not c.is_preferred, c.minutes))
 
-    logger.info(
+    # 사용자 GPS 좌표(약 11m 정밀도)가 담겨 요청마다 상시 기록하지 않도록 DEBUG
+    logger.debug(
         "MobilityPlan 완료 | origin=(%.4f,%.4f) dest=(%.4f,%.4f) preferred=%s cards=%s",
         origin.lat, origin.lng,
         destination.lat, destination.lng,

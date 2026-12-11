@@ -17,11 +17,21 @@ _ERR_INTERNAL  = "서버 내부 오류가 발생했습니다."
 
 @router.get("", status_code=status.HTTP_200_OK)
 async def get_nudges(repo: RepoDep, user_id: CurrentUserDep):
-    """미읽음 넛지 목록 반환 (최신순 최대 20건)."""
+    """미읽음 넛지 목록 반환 (최신순 최대 20건, 관련 일정 schedule 포함)."""
     try:
         return await repo.get_pending_nudges(user_id=user_id)
     except Exception:
         logger.exception("넛지 조회 실패 | user_id=%s", user_id)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_INTERNAL)
+
+
+@router.get("/history", status_code=status.HTTP_200_OK)
+async def get_nudge_history(repo: RepoDep, user_id: CurrentUserDep):
+    """읽은 넛지 기록 (최신순 최대 30건, 관련 일정 schedule 포함) — Home 넛지 '기록' 탭."""
+    try:
+        return await repo.get_read_nudges(user_id=user_id)
+    except Exception:
+        logger.exception("넛지 기록 조회 실패 | user_id=%s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_INTERNAL)
 
 

@@ -4,7 +4,76 @@
 @source "../constants";
 @source "../types";
 
+/* next-themes class 전략과 연동: <html class="dark"> 기준으로 dark: prefix 동작 */
+/* @custom-variant dark: built-in dark variant 오버라이드 (미디어쿼리 → class 기반으로 전환) */
+/* :is 대신 :where(명시도 0)를 써야 다크 모드에서 hover/focus 유틸이 dark: 기본값에 묻히지 않는다 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* 색 토큰 — :root가 라이트, .dark가 다크 값. 명시도가 같아 .dark가 :root 뒤에 와야 덮어쓴다.
+   컴포넌트는 hex 대신 아래 @theme inline의 Tailwind 이름(bg-bg, text-fg-3, border-line …)만 쓴다 */
+:root {
+  --bg: #F6F7F9; --bg-raised: #FFFFFF; --bg-hover: rgba(16,24,40,.04); --bg-active: #E7EAEF;
+  --line: rgba(16,24,40,.09); --line-strong: rgba(16,24,40,.16);
+  --fg: #12151C; --fg-2: #2F3542; --fg-3: #586071; --fg-4: #687083;
+  --accent: #5EBFB5; --accent-hover: #4DAAA0; --on-accent: #0D0F16; --accent-ink: #1F7A71;
+  --accent-tint: rgba(31,122,113,.08); --accent-line: rgba(31,122,113,.45);
+  --star: #D39A2C; --star-empty: #D6DAE1; --warn: #A86B0C; --warn-tint: rgba(168,107,12,.08);
+  --danger: #C93B3A; --danger-tint: rgba(201,59,58,.08);
+  --block: #FFFFFF; --block-done: #EEF0F3; --block-line: rgba(16,24,40,.14); --block-done-line: rgba(16,24,40,.06);
+  --grid: rgba(16,24,40,.07); --shadow: 0 12px 32px rgba(16,24,40,.14); --scrim: rgba(16,24,40,.35);
+  --sat-high: #2A78D6; --sat-mid: #9AA1AE; --sat-low: #E34948;
+}
+.dark {
+  --bg: #111319; --bg-raised: #181B24; --bg-hover: rgba(255,255,255,.04); --bg-active: #2A2E3B;
+  --line: rgba(255,255,255,.07); --line-strong: rgba(255,255,255,.12);
+  --fg: #F2F3F5; --fg-2: #C8CDD8; --fg-3: #9098A8; --fg-4: #7D8597;
+  --accent: #5EBFB5; --accent-hover: #4DAAA0; --on-accent: #0D0F16; --accent-ink: #5EBFB5;
+  --accent-tint: rgba(94,191,181,.10); --accent-line: rgba(94,191,181,.5);
+  --star: #E0B15A; --star-empty: #3A3F52; --warn: #E0B15A; --warn-tint: rgba(224,177,90,.08);
+  --danger: #E66767; --danger-tint: rgba(230,103,103,.10);
+  --block: #1B1F2A; --block-done: rgba(255,255,255,.03); --block-line: rgba(255,255,255,.10); --block-done-line: rgba(255,255,255,.05);
+  --grid: rgba(255,255,255,.05); --shadow: 0 12px 32px rgba(0,0,0,.45); --scrim: rgba(5,6,10,.6);
+  --sat-high: #3987E5; --sat-mid: #7D8597; --sat-low: #E66767;
+}
+
+/* 다른 변수를 참조하는 토큰은 inline으로 — 유틸이 var()를 그 자리에서 풀어 테마 전환을 그대로 따른다 */
+@theme inline {
+  --color-bg: var(--bg); --color-raised: var(--bg-raised); --color-hover: var(--bg-hover); --color-active: var(--bg-active);
+  --color-line: var(--line); --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg); --color-fg-2: var(--fg-2); --color-fg-3: var(--fg-3); --color-fg-4: var(--fg-4);
+  --color-accent: var(--accent); --color-accent-hover: var(--accent-hover); --color-on-accent: var(--on-accent);
+  --color-accent-ink: var(--accent-ink); --color-accent-tint: var(--accent-tint); --color-accent-line: var(--accent-line);
+  --color-star: var(--star); --color-star-empty: var(--star-empty); --color-warn: var(--warn); --color-warn-tint: var(--warn-tint);
+  --color-danger: var(--danger); --color-danger-tint: var(--danger-tint);
+  --color-block: var(--block); --color-block-done: var(--block-done); --color-block-line: var(--block-line); --color-block-done-line: var(--block-done-line);
+  --color-grid: var(--grid); --color-scrim: var(--scrim);
+  --color-sat-high: var(--sat-high); --color-sat-mid: var(--sat-mid); --color-sat-low: var(--sat-low);
+  --shadow-pop: var(--shadow);
+}
+
+/* 값이 고정인 토큰 — 일반 @theme로 두어 preflight의 --default-font-family가 var(--font-sans)로 이어지게 한다 */
+@theme {
+  --font-sans: 'Pretendard Variable', Pretendard, system-ui, sans-serif;
+  --ease-ui: cubic-bezier(.3,.7,.2,1);
+  /* 시안이 허용한 유일한 반복 애니메이션 — 이동 시간 계산 중 자리 상자 */
+  --animate-breathe: breathe 1.2s ease-in-out infinite;
+  @keyframes breathe {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .6; }
+  }
+}
+
 @layer base {
+  :root { color-scheme: light; }
+  .dark { color-scheme: dark; }
+  html, body {
+    background-color: var(--bg);
+    color: var(--fg);
+    transition: background-color 220ms, color 220ms;
+  }
+  input::placeholder, textarea::placeholder { color: var(--fg-4); }
+  /* 펼친 select 목록도 테마 색을 따르게 (기본값은 OS 흰 배경) */
+  select option { background-color: var(--bg-raised); color: var(--fg); }
   * {
     scrollbar-width: none;
     -ms-overflow-style: none;

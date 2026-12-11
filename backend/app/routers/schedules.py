@@ -12,17 +12,35 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Annotated, Any, AsyncIterator
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
+from cachetools import TTLCache
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, status
 
 from app.core.auth import CurrentUserDep
 from app.core.config import get_settings
 from app.core.deps import HttpDep, OpenAIDep, RepoDep
+from app.core.limits import user_budget, within_budget
 from app.core.state import get_openai, get_supabase
 from app.db.repository import ScheduleRepository
-from app.models.schemas import InsightRequest, InsightResponse, ScheduleCreateRequest, ScheduleSuggestion, ScheduleUpdateRequest
-from app.services.ai import distill_and_update_ltm, generate_insight_text, generate_schedule_suggestions, parse_schedule
+from app.models.schemas import (
+    DateStr,
+    InsightRequest,
+    InsightResponse,
+    ResequenceItem,
+    ScheduleCreateRequest,
+    ScheduleSuggestion,
+    ScheduleUpdateRequest,
+)
+from app.services.ai import (
+    AIBusyError,
+    distill_and_update_ltm,
+    generate_insight_text,
+    generate_schedule_suggestions,
+    openai_request_slot,
+    parse_schedule,
+)
+from app.services.graph import project_schedules
 from app.services.mobility_engine import geocode_with_kakao, geocode_with_naver, geocode_with_nominatim
 from app.utils.time import format_time, parse_time_to_float
 
@@ -33,6 +51,54 @@ _ERR_INTERNAL  = "서버 내부 오류가 발생했습니다. 잠시 후 다시 
 _ERR_AI        = "AI 응답 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
 _ERR_NOT_FOUND = "일정을 찾을 수 없거나 수정 권한이 없습니다."
 
+# 이 필드가 채워진 수정은 '사람·만족도' 정보가 추가된 것 → 해당 일정을 다시 증류
+_DISTILL_TRIGGER_FIELDS = ("memo", "with_who", "rating", "rating_note")
+# 이 필드가 바뀌면 그래프의 사람·장소·카테고리·시간대 연결이 달라진다 → 증류 조건이 아니어도 투영은 다시
+_GRAPH_FIELDS = ("hour", "location", "category", "with_who")
+
+# 사용자 기준 분당 한도 — OpenAI를 부르는 동작만 (일일 상한은 settings.rate_limit_ai_daily, app.core.limits)
+_SUGGEST_PER_MIN = 20
+_DISTILL_PER_MIN = 30
+# 재배열 요청 한 번에 받는 일정 수 (하루 조회 상한 query_max_limit과 같은 크기)
+_RESEQUENCE_MAX_ITEMS = 200
+_INSIGHT_BUDGET = user_budget("ai", "insight", get_settings().rate_limit_insight)
+
+
+async def _insight_admission(user_id: CurrentUserDep) -> AsyncIterator[None]:
+    """일정 등록을 들이는 순서 — 인증 → OpenAI 칸 → 사용자 한도. scope="function"으로 건다(응답·증류 전에 칸 반납).
+
+    인증이 먼저다: 로그인하지 않은 요청이 칸과 대기 줄을 차지하지 못한다.
+    한도는 칸 뒤에 센다: 자리가 없어 503으로 돌아간 요청이 일일 한도를 쓰지 않는다.
+    파싱 → 인사이트 두 번의 OpenAI 호출이 이 칸 하나를 이어 쓴다.
+    """
+    async with openai_request_slot():
+        await _INSIGHT_BUDGET(user_id)
+        yield
+
+
+# 추천 결과 캐시 — Calendar를 오늘로 열 때마다 불리는 조회라, 입력이 같으면 10분 동안 OpenAI를 다시 부르지 않는다.
+# 키에 미완료 일정과 오늘 일정의 시간 배치가 들어 있어 일정이 바뀌면 바로 새로 계산한다 (프로세스 메모리 — 복제본마다 따로 둔다)
+_SUGGEST_CACHE: TTLCache[tuple, list[dict]] = TTLCache(maxsize=1000, ttl=600)
+
+
+async def _distill_updated_schedule(*, user_id: str, schedule_id: str, distill: bool = True) -> None:
+    """수정된 일정 전체를 다시 읽어 Ghost Distillation 실행 (BackgroundTask 전용).
+
+    distill=False(시간·장소·카테고리만 바뀐 경우)면 LLM 증류 없이 그래프 투영만 다시 한다.
+    """
+    repo = ScheduleRepository(get_supabase())
+    try:
+        row = await repo.get_schedule(user_id=user_id, schedule_id=schedule_id)
+    except Exception:
+        logger.exception("재증류용 일정 조회 실패 | schedule_id=%s user_id=%s", schedule_id, user_id)
+        return
+    if not row:
+        return
+    if distill:
+        await distill_and_update_ltm(get_openai(), repo, user_id, row)  # 그래프 투영 포함
+    else:
+        await project_schedules(repo, user_id, [row])
+
 
 # ── Ghost Block 추천 조회 ─────────────────────────────────────────
 @router.get("/schedules/suggestions", response_model=list[ScheduleSuggestion])
@@ -40,7 +106,8 @@ async def get_schedule_suggestions(
     repo: RepoDep,
     openai: OpenAIDep,
     user_id: CurrentUserDep,
-    date: str = Query(..., description="오늘 날짜 (YYYY-MM-DD)"),
+    # Query를 기본값 자리에 두면 DateStr의 형식·실제 날짜 검증이 빠진다 — Annotated 안에 함께 적는다
+    date: Annotated[DateStr, Query(description="오늘 날짜 (YYYY-MM-DD)")],
 ):
     """어제 미완료 일정 → LTM 분석 → 오늘 최적 시간 추천 (Ghost Block)."""
     try:
@@ -49,9 +116,26 @@ async def get_schedule_suggestions(
             repo.get_unrated_schedules_for_date(user_id=user_id, date=yesterday),
             repo.list_by_date(user_id=user_id, date=date),
         )
+        # 이미 오늘로 옮긴(수락한) 일정은 다시 추천하지 않음 — 원본은 미평가로 남아 있어 매번 재추천되던 문제
+        todays_titles = {(s.get("title") or "").strip() for s in todays_schedules}
+        # 휴식(회복 넛지가 넣은 '회복 휴식' 포함)은 미룬 할 일이 아니므로 미평가여도 재추천하지 않음
+        unfinished = [
+            s for s in unfinished
+            if (s.get("title") or "").strip() not in todays_titles and s.get("category") != "휴식"
+        ]
         if not unfinished:
             return []
-        return await generate_schedule_suggestions(
+        cache_key = (
+            user_id, date,
+            tuple(sorted(str(s["id"]) for s in unfinished)),
+            tuple((s.get("hour"), s.get("duration")) for s in todays_schedules),
+        )
+        if (cached := _SUGGEST_CACHE.get(cache_key)) is not None:
+            return cached
+        # 화면에 들어올 때마다 불리는 조회다 — OpenAI를 실제로 부를 때만 사용자 한도를 쓰고, 넘으면 추천 없이 돌려준다
+        if not await within_budget(user_id, "ai", "suggest", _SUGGEST_PER_MIN):
+            return []
+        suggestions = await generate_schedule_suggestions(
             openai=openai,
             repo=repo,
             user_id=user_id,
@@ -59,6 +143,10 @@ async def get_schedule_suggestions(
             unfinished=unfinished,
             todays_schedules=todays_schedules,
         )
+        _SUGGEST_CACHE[cache_key] = suggestions
+        return suggestions
+    except AIBusyError:
+        return []  # OpenAI 자리가 없다 — 추천은 화면이 자동으로 부르는 부가 기능이라 오류 대신 빈 목록으로 돌려준다
     except Exception:
         logger.exception("Ghost 추천 조회 실패 | date=%s user_id=%s", date, user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_INTERNAL)
@@ -71,7 +159,10 @@ async def create_schedule_direct(
     repo: RepoDep,
     user_id: CurrentUserDep,
 ):
-    """Ghost Block 수락용 직접 일정 생성 (AI 분석 없이)."""
+    """Ghost Block 수락용 직접 일정 생성 (AI 분석 없이).
+
+    original_id가 있으면 원본의 동행인·장소·좌표를 이어받는다(미팅 넛지·인물 기억이 끊기지 않도록).
+    """
     end_hour = req.hour + req.duration
     record = {
         "user_id":  user_id,
@@ -83,9 +174,14 @@ async def create_schedule_direct(
         "time_str": f"{format_time(req.hour)} - {format_time(end_hour)}",
     }
     try:
+        if req.original_id:
+            original = await repo.get_schedule(user_id=user_id, schedule_id=req.original_id)
+            for key in ("with_who", "location", "address", "dest_lat", "dest_lng"):
+                if original and original.get(key) is not None:
+                    record[key] = original[key]
         await repo.insert(record)
     except Exception:
-        logger.exception("직접 일정 생성 실패 | user_id=%s title=%s", user_id, req.title)
+        logger.exception("직접 일정 생성 실패 | user_id=%s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_INTERNAL)
     return {"message": "생성 완료"}
 
@@ -95,7 +191,7 @@ async def create_schedule_direct(
 async def get_schedules(
     repo: RepoDep,
     user_id: CurrentUserDep,
-    date: str = Query(..., description="조회할 날짜 (YYYY-MM-DD)"),
+    date: Annotated[DateStr, Query(description="조회할 날짜 (YYYY-MM-DD)")],
 ):
     """날짜별 일정 목록 조회 — 본인 데이터만 반환."""
     try:
@@ -106,7 +202,12 @@ async def get_schedules(
 
 
 # ── 인사이트 생성 + DB 저장 ────────────────────────────────────────
-@router.post("/insight", response_model=InsightResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/insight",
+    response_model=InsightResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_insight_admission, scope="function")],
+)
 async def generate_insight(
     req: InsightRequest,
     repo: RepoDep,
@@ -131,7 +232,7 @@ async def generate_insight(
     try:
         parsed = await parse_schedule(openai, req.title)
     except Exception:
-        logger.exception("일정 파싱 실패 | user_id=%s title=%s", user_id, req.title)
+        logger.exception("일정 파싱 실패 | user_id=%s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_AI)
 
     hour     = parse_time_to_float(req.hour)
@@ -154,7 +255,7 @@ async def generate_insight(
             )
             if kakao_result:
                 coords, road_address = kakao_result
-                logger.info("Kakao 지오코딩 성공 | %s → %s (%.4f, %.4f)", location, road_address, coords.lat, coords.lng)
+                logger.info("Kakao 지오코딩 성공")  # 장소명·주소·좌표는 개인 위치 기록이라 로그에 남기지 않는다
                 return road_address, coords.lat, coords.lng
 
         # 2차: Naver REST API (도로명 주소 정확도 높음)
@@ -167,17 +268,26 @@ async def generate_insight(
             )
             if naver_result:
                 coords, road_address = naver_result
-                logger.info("Naver 지오코딩 성공 | %s → %s (%.4f, %.4f)", location, road_address, coords.lat, coords.lng)
+                logger.info("Naver 지오코딩 성공")
                 return road_address, coords.lat, coords.lng
 
         # 3차: Nominatim (OpenStreetMap, 무료/구독 불필요 — 최후 폴백)
         nominatim_result = await geocode_with_nominatim(http, query=location)
         if nominatim_result:
             coords, _ = nominatim_result
-            logger.info("Nominatim 지오코딩 성공 | %s → (%.4f, %.4f)", location, coords.lat, coords.lng)
+            logger.info("Nominatim 지오코딩 성공")
             return parsed.address, coords.lat, coords.lng
 
         return parsed.address, None, None
+
+    async def _geocode_or_skip() -> tuple[str | None, float | None, float | None]:
+        # 좌표는 부가 정보다 — 지오코딩이 실패해도 일정 등록은 계속한다. 여기서 예외가 먼저 나가면 gather가 끝나면서
+        # 아직 돌던 인사이트 호출이 '칸을 쥔 요청' 표시만 가진 채 남아, 칸 없이 OpenAI를 부르게 된다
+        try:
+            return await _geocode_location()
+        except Exception:
+            logger.exception("지오코딩 실패 — 좌표 없이 저장 | user_id=%s", user_id)
+            return parsed.address, None, None
 
     try:
         insight_text, geocode_result = await asyncio.gather(
@@ -191,11 +301,14 @@ async def generate_insight(
                 hour=hour,
                 duration=req.duration,
                 location=location,
+                with_who=parsed.with_who or req.with_who,
+                category=parsed.category,
+                location_kind=parsed.location_kind,
             ),
-            _geocode_location(),
+            _geocode_or_skip(),
         )
     except Exception:
-        logger.exception("인사이트 생성 실패 | user_id=%s title=%s", user_id, title)
+        logger.exception("인사이트 생성 실패 | user_id=%s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_AI)
 
     resolved_address, dest_lat, dest_lng = geocode_result
@@ -224,9 +337,9 @@ async def generate_insight(
     }
 
     try:
-        await repo.insert(schedule_data)
+        saved = await repo.insert(schedule_data)
     except Exception:
-        logger.exception("DB 저장 실패 | user_id=%s title=%s", user_id, title)
+        logger.exception("DB 저장 실패 | user_id=%s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=_ERR_INTERNAL)
 
     # 이슈 #1 수정: lifespan 레벨 클라이언트 직접 주입 (수명 안전)
@@ -239,7 +352,7 @@ async def generate_insight(
         openai=bg_openai,
         repo=bg_repo,
         user_id=user_id,
-        new_schedule=schedule_data,
+        new_schedule={**schedule_data, "id": (saved or {}).get("id")},  # id: 그래프 투영용
     )
 
     return InsightResponse(insight=insight_text)
@@ -252,8 +365,12 @@ async def update_schedule(
     req: ScheduleUpdateRequest,
     repo: RepoDep,
     user_id: CurrentUserDep,
+    background_tasks: BackgroundTasks,
 ):
-    """일정 수정 — 본인 소유 레코드만 수정 가능."""
+    """일정 수정 — 본인 소유 레코드만 수정 가능.
+
+    메모·동행인·별점·회고가 담긴 수정이면 응답 후 해당 일정을 백그라운드로 재증류한다.
+    """
     # 이슈 #3 수정: 히든 필드 포함
     update_data: dict[str, Any] = {
         k: v
@@ -302,6 +419,14 @@ async def update_schedule(
     if updated == 0:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=_ERR_NOT_FOUND)
 
+    distill = any(update_data.get(k) not in (None, "") for k in _DISTILL_TRIGGER_FIELDS)
+    # 증류는 OpenAI 호출 — 사용자 한도를 넘으면 수정은 그대로 저장하고 증류만 건너뛴다 (당일 기록은 야간 배치가 다시 읽는다)
+    if distill and not await within_budget(user_id, "ai", "distill", _DISTILL_PER_MIN):
+        logger.warning("증류 한도 초과 — 이번 수정의 증류를 건너뜀 | user_id=%s schedule_id=%s", user_id, schedule_id)
+        distill = False
+    if distill or any(k in update_data for k in _GRAPH_FIELDS):
+        background_tasks.add_task(_distill_updated_schedule, user_id=user_id, schedule_id=schedule_id, distill=distill)
+
     return {"message": "수정 성공"}
 
 
@@ -330,7 +455,7 @@ async def delete_schedule(
 async def resequence_schedules(
     repo: RepoDep,
     user_id: CurrentUserDep,
-    payload: list[dict],
+    payload: list[ResequenceItem] = Body(..., max_length=_RESEQUENCE_MAX_ITEMS),
 ):
     """드래그 앤 드롭 재배열 결과를 단일 Bulk Upsert로 저장.
 
@@ -355,7 +480,7 @@ async def resequence_schedules(
     try:
         updated_count, unauthorized_ids = await repo.bulk_resequence(
             user_id=user_id,
-            items=payload,
+            items=[item.model_dump() for item in payload],
         )
     except Exception:
         logger.exception("재배열 실패 | user_id=%s", user_id)

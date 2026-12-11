@@ -7,6 +7,9 @@
  */
 import { supabase } from "@/lib/supabaseClient";
 
+/** 백엔드 API 베이스 URL — 모든 호출부가 이 값 하나만 사용한다(배포 시 NEXT_PUBLIC_API_URL로 교체). */
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
 export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const { data: { session } } = await supabase.auth.getSession();
   const token = session?.access_token ?? null;

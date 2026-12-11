@@ -143,8 +143,11 @@ async def fetch_transit_time(
             parts = []
             for lg in transit_legs[:2]:
                 mode = lg.get("mode", "")
-                route = lg.get("route") or lg.get("routeColor") or ""
-                label = {"BUS": "버스", "SUBWAY": "지하철", "RAIL": "기차"}.get(mode, mode)
+                route = lg.get("route") or ""  # routeColor(예: 0052A4)는 색상 코드라 노선명으로 쓰지 않음
+                label = {
+                    "BUS": "버스", "SUBWAY": "지하철", "RAIL": "기차",
+                    "TRAIN": "기차", "EXPRESSBUS": "고속버스",
+                }.get(mode, mode)
                 parts.append(f"{label} {route}".strip())
             summary = " → ".join(parts)
         else:

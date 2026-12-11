@@ -2,30 +2,33 @@
 
 보안: X-Cron-Secret 헤더 검증 — 외부 스케줄러(Vercel Cron, GitHub Actions 등)에서 호출.
 타임존: KST(UTC+9) 기준 전날 날짜를 계산하여 해당 일의 모든 유저를 순회.
+
+주의(운영): scheduler_worker.py의 02:00 KST 잡과 같은 함수(core.scheduler.run_nightly_distill)를 부른다.
+  - 처리한 날짜를 기록하지 않아(멱등성 표식 없음) 두 경로를 함께 운용하거나 외부 cron이 재시도하면
+    같은 날짜가 이중 증류된다. 운영에서는 둘 중 하나만 사용한다.
+  - 외부 cron으로 운용한다면 실행 시각도 02:00 KST로 맞춘다(resequence.py의 지난 날짜 즉시 증류 기준).
 """
 from __future__ import annotations
 
-import asyncio
+import hmac
 import logging
-from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Header, HTTPException, status
 
 from app.core.config import get_settings
 from app.core.deps import OpenAIDep, RepoDep
-from app.services.ai import distill_daily_batch
+from app.core.scheduler import run_nightly_distill
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/cron")
-
-_KST = timezone(timedelta(hours=9))
 
 
 def _verify_cron_secret(secret: str | None) -> None:
     """X-Cron-Secret 헤더 검증. 미설정 환경에서는 모든 요청 차단."""
     cfg = get_settings()
     expected = cfg.cron_secret
-    if not expected or not secret or secret != expected:
+    # 상수 시간 비교 — 응답 시간 차이로 비밀값을 한 글자씩 좁히지 못하게
+    if not expected or not secret or not hmac.compare_digest(secret.encode(), expected.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Cron-Secret",
@@ -46,66 +49,16 @@ async def nightly_distill_ltm(
 
     처리 흐름:
     1. X-Cron-Secret 검증
-    2. KST 기준 어제 날짜 계산
-    3. 해당 날짜 활성 유저 목록 조회 (schedules ∪ reflection_deltas)
-    4. 유저별 순회 — 한 유저 실패가 다른 유저에 전파되지 않도록 독립 예외 처리
-    5. 처리 결과 요약 반환
+    2. 전날(KST) 활성 유저를 사용자 단위로 증류 (core.scheduler.run_nightly_distill — 한 유저의 실패는 그 유저만 failed)
+    3. 처리 결과 요약 반환 {date, total_users, success, failed, skipped}
     """
     _verify_cron_secret(x_cron_secret)
 
-    yesterday = (datetime.now(_KST) - timedelta(days=1)).strftime("%Y-%m-%d")
-
     try:
-        user_ids = await repo.get_active_users_for_date(date=yesterday)
+        return await run_nightly_distill(repo, openai)
     except Exception:
-        logger.exception("야간 배치 — 활성 유저 조회 실패 | date=%s", yesterday)
+        logger.exception("야간 배치 — 활성 유저 조회 실패")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="활성 유저 목록 조회에 실패했습니다.",
         )
-
-    if not user_ids:
-        logger.info("야간 배치 — 대상 유저 없음 | date=%s", yesterday)
-        return {"date": yesterday, "total_users": 0, "success": 0, "failed": 0, "skipped": 0}
-
-    logger.info("야간 배치 시작 | date=%s total_users=%d", yesterday, len(user_ids))
-
-    success = failed = skipped = 0
-
-    for user_id in user_ids:
-        try:
-            schedules, deltas = await asyncio.gather(
-                repo.list_by_date(user_id=user_id, date=yesterday),
-                repo.get_reflection_deltas_for_date(user_id=user_id, date=yesterday),
-            )
-
-            if not schedules and not deltas:
-                skipped += 1
-                continue
-
-            await distill_daily_batch(
-                openai=openai,
-                repo=repo,
-                user_id=user_id,
-                date=yesterday,
-                schedules=schedules,
-                deltas=deltas,
-            )
-            success += 1
-
-        except Exception:
-            logger.exception("야간 배치 — 유저 증류 실패 | user_id=%s date=%s", user_id, yesterday)
-            failed += 1
-
-    logger.info(
-        "야간 배치 완료 | date=%s total=%d success=%d failed=%d skipped=%d",
-        yesterday, len(user_ids), success, failed, skipped,
-    )
-
-    return {
-        "date":        yesterday,
-        "total_users": len(user_ids),
-        "success":     success,
-        "failed":      failed,
-        "skipped":     skipped,
-    }

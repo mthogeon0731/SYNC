@@ -2,16 +2,21 @@
 
 구현 전략:
 - prod: Authorization: Bearer <token> → Supabase JWT 검증
-        ES256 (신규 프로젝트): JWKS 공개키로 검증
+        ES256/RS256 (비대칭 서명키): JWKS 공개키로 검증
         HS256 (구형 프로젝트): supabase_jwt_secret으로 검증
-- dev : DEV_MODE=true → 환경변수 기반 우회, 더미 user_id 반환
+- dev : APP_ENV=dev + DEV_MODE=true → 환경변수 기반 우회, 더미 user_id 반환
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
+import time
+from functools import lru_cache
 from typing import Annotated
 
+from cachetools import TTLCache
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -21,34 +26,42 @@ logger = logging.getLogger(__name__)
 
 _bearer = HTTPBearer(auto_error=False)
 _DEV_USER_ID = "00000000-0000-0000-0000-000000000000"
+_LEEWAY_SEC = 30  # 서버 시계가 Supabase보다 늦어도 막 발급된 토큰(iat)이 401 나지 않도록
+# PyJWT는 exp가 있을 때만 만료를 검사한다 — 만료 없는 토큰이 통과하지 않도록 필수로 요구한다
+_REQUIRED_CLAIMS = ("exp", "sub", "aud")
 
-# JWKS 공개키 캐시: kid → 공개키 객체 (프로세스 수명 동안 유지)
-_jwks_cache: dict[str, object] = {}
+# 검증을 통과한 토큰의 결과를 잠깐 기억한다: sha256(토큰) → (user_id, exp).
+# 화면 하나가 같은 토큰으로 요청을 여러 번 보내는데, 매번 스레드로 넘겨 서명을 다시 확인하는 데 요청당 CPU의 약 1/6이 들었다(2026-11 실측).
+# 서명·aud·필수 클레임은 토큰이 같으면 결과가 같고, 만료는 기억한 exp로 매번 다시 본다. 키 폐기 반영은 JWKS 캐시(10분)보다 최대 60초 늦어질 뿐이다.
+# 통과한 토큰만 넣으므로 가짜 토큰으로 채울 수 없고, 토큰 원문은 두지 않는다(해시만).
+_VERIFIED: TTLCache[bytes, tuple[str, float]] = TTLCache(maxsize=10_000, ttl=60)
 
 
-def _get_ec_public_key(kid: str, supabase_url: str) -> object:
-    """Supabase JWKS 엔드포인트에서 ES256 공개키를 가져와 캐시."""
-    if kid in _jwks_cache:
-        return _jwks_cache[kid]
+@lru_cache(maxsize=1)
+def _jwks_client(supabase_url: str):
+    """Supabase JWKS 클라이언트 — 키 세트 10분 캐시(폐기 키 반영), EC·RSA 혼합 세트 처리.
 
-    import requests
-    from jwt.algorithms import ECAlgorithm
+    조회 실패·미등록 kid는 PyJWTError 계열 예외로 올라와 401로 변환된다.
+    """
+    import ssl
 
-    url = f"{supabase_url}/auth/v1/.well-known/jwks.json"
-    resp = requests.get(url, timeout=5)
-    resp.raise_for_status()
+    import certifi
+    from jwt import PyJWKClient
 
-    for jwk in resp.json().get("keys", []):
-        _jwks_cache[jwk["kid"]] = ECAlgorithm.from_jwk(json.dumps(jwk))
-
-    if kid not in _jwks_cache:
-        raise ValueError(f"kid={kid} 공개키를 찾을 수 없습니다.")
-
-    return _jwks_cache[kid]
+    return PyJWKClient(
+        f"{supabase_url}/auth/v1/.well-known/jwks.json",
+        lifespan=600,
+        timeout=5,
+        # urllib 기본 UA(Python-urllib)는 일부 WAF에서 403 처리되므로 명시
+        headers={"User-Agent": "SYNC-LifeOS/1.0"},
+        # urllib 기본은 OS 인증서 저장소라 환경(Windows 지연 루트 등록·macOS python.org 빌드)에 따라
+        # 검증이 실패할 수 있음 → 기존 requests·httpx와 같은 certifi 번들로 고정
+        ssl_context=ssl.create_default_context(cafile=certifi.where()),
+    )
 
 
 def _decode_jwt(token: str) -> dict:
-    """Supabase JWT 검증 — ES256/HS256 자동 감지."""
+    """Supabase JWT 검증 — ES256·RS256(JWKS)/HS256 자동 감지."""
     import base64
     import jwt as pyjwt
     from jwt.exceptions import PyJWTError
@@ -68,12 +81,33 @@ def _decode_jwt(token: str) -> dict:
     cfg = get_settings()
 
     try:
-        if alg == "ES256" and kid:
-            key = _get_ec_public_key(kid, cfg.supabase_url)
-            return pyjwt.decode(token, key, algorithms=["ES256"], audience="authenticated")
-        else:
+        if alg in ("ES256", "RS256") and kid:
+            try:
+                signing_key = _jwks_client(cfg.supabase_url).get_signing_key(kid)
+            except PyJWTError:
+                raise
+            except Exception as exc:
+                # 응답 도중 연결 끊김·비JSON 본문은 PyJWKClient가 감싸지 않아 500이 되므로 401 경로로 통일
+                raise PyJWTError(f"JWKS 조회 실패: {exc!r}") from exc
+            # 허용 alg를 키 자신의 알고리즘으로 고정 (헤더 alg 조작에 의한 혼동 방지)
             return pyjwt.decode(
-                token, cfg.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated"
+                token, signing_key, algorithms=[signing_key.algorithm_name],
+                audience="authenticated", leeway=_LEEWAY_SEC,
+                options={"require": list(_REQUIRED_CLAIMS)},
+            )
+        else:
+            # 빈 시크릿이면 PyJWT가 경고만 내고 서명을 통과시켜 누구나 토큰을 위조할 수 있음
+            if not cfg.supabase_jwt_secret:
+                logger.warning("SUPABASE_JWT_SECRET 미설정 — HS256 토큰 거부")
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED,
+                    detail="유효하지 않거나 만료된 인증 토큰입니다.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return pyjwt.decode(
+                token, cfg.supabase_jwt_secret, algorithms=["HS256"],
+                audience="authenticated", leeway=_LEEWAY_SEC,
+                options={"require": list(_REQUIRED_CLAIMS)},
             )
     except PyJWTError as exc:
         logger.warning("JWT 검증 실패: %s", exc)
@@ -101,8 +135,8 @@ async def get_current_user(
     """
     cfg = get_settings()
 
-    # ── DEV_MODE: 환경변수 기반 우회 (prod에서는 config 단계에서 차단) ──
-    if cfg.dev_mode:
+    # ── DEV_MODE: APP_ENV=dev에서만 우회 (staging·prod에서는 무시하고 JWT 검증) ──
+    if cfg.dev_mode and cfg.is_dev:
         logger.warning(
             "⚠️  DEV_MODE 활성화 — 인증 우회 중 (user_id=%s). "
             "프로덕션 배포 전 DEV_MODE=false 확인 필수.",
@@ -119,7 +153,14 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    payload = _decode_jwt(credentials.credentials)
+    token_key = hashlib.sha256(credentials.credentials.encode()).digest()
+    verified = _VERIFIED.get(token_key)
+    if verified and verified[1] > time.time():
+        request.state.user_id = verified[0]
+        return verified[0]
+
+    # JWKS 조회(동기 HTTP)가 이벤트 루프를 멈추지 않도록 스레드에서 검증
+    payload = await asyncio.to_thread(_decode_jwt, credentials.credentials)
     user_id: str = payload.get("sub", "")
     if not user_id:
         raise HTTPException(
@@ -127,6 +168,7 @@ async def get_current_user(
             detail="토큰에 사용자 정보가 없습니다.",
         )
 
+    _VERIFIED[token_key] = (user_id, float(payload["exp"]))
     request.state.user_id = user_id
     return user_id
 

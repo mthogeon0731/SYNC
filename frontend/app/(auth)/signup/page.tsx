@@ -1,8 +1,12 @@
 "use client";
+// 회원가입 — 이메일·비밀번호로 Supabase 가입. 오류는 입력 아래 13px 한 줄, 인증 메일을 보내면 안내로 바뀐다
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import Link from "next/link";
+import Button from "@/components/ui/Button";
 import { supabase } from "@/lib/supabaseClient";
+import Field from "../Field";
 
 const ERROR_MAP: Record<string, string> = {
   "User already registered":    "이미 가입된 이메일입니다. 로그인해 주세요.",
@@ -19,12 +23,15 @@ function mapError(msg: string): string {
 }
 
 export default function SignupPage() {
+  const router = useRouter();
   const [email, setEmail]       = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm]   = useState("");
   const [error, setError]       = useState("");
   const [success, setSuccess]   = useState(false);
   const [loading, setLoading]   = useState(false);
+
+  const mismatch = confirm.length > 0 && confirm !== password;
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -40,7 +47,7 @@ export default function SignupPage() {
     }
 
     setLoading(true);
-    const { error } = await supabase.auth.signUp({ email, password });
+    const { data, error } = await supabase.auth.signUp({ email, password });
 
     if (error) {
       setError(mapError(error.message));
@@ -48,123 +55,60 @@ export default function SignupPage() {
       return;
     }
 
+    // 이메일 확인이 켜진 프로젝트는 기존 이메일 재가입에도 error 없이 identities가 빈 user를 준다(계정 열거 방지)
+    if (data.user?.identities?.length === 0) {
+      setError(ERROR_MAP["User already registered"]);
+      setLoading(false);
+      return;
+    }
+
+    // 이메일 확인을 끈 프로젝트는 바로 세션이 생기므로 인증 메일 안내 대신 홈으로 보낸다
+    if (data.session) {
+      router.replace("/");
+      return;
+    }
+
     setSuccess(true);
     setLoading(false);
   };
 
-  return (
-    <div className="w-full max-w-sm">
-      {/* 로고 */}
-      <div className="text-center mb-10">
-        <p className="text-[10px] font-black text-[#5EBFB5] uppercase tracking-[0.3em] mb-1">AI Life OS</p>
-        <h1 className="text-3xl font-black text-[#E0E0E0] tracking-tight">SYNC</h1>
-      </div>
-
-      {/* 카드 */}
-      <div className="bg-[#1A1D28]/80 backdrop-blur-xl border border-white/[0.08] rounded-2xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.4)]">
-        {success ? (
-          /* 가입 성공 — 이메일 인증 안내 */
-          <div className="text-center py-4">
-            <div className="w-12 h-12 rounded-2xl bg-[#5EBFB5]/10 border border-[#5EBFB5]/20 flex items-center justify-center mx-auto mb-4">
-              <span className="text-2xl">✉️</span>
-            </div>
-            <h2 className="text-[#E0E0E0] font-bold text-lg mb-2">인증 메일을 보냈습니다</h2>
-            <p className="text-[#9098A8] text-sm leading-relaxed">
-              <span className="text-[#5EBFB5] font-semibold">{email}</span>으로 전송된<br />
-              인증 링크를 클릭하면 로그인할 수 있습니다.
-            </p>
-            <Link
-              href="/login"
-              className="inline-block mt-6 text-[12px] text-[#5EBFB5] font-bold hover:underline"
-            >
-              로그인 페이지로 →
-            </Link>
-          </div>
-        ) : (
-          <>
-            <h2 className="text-[#E0E0E0] font-bold text-lg mb-6">회원가입</h2>
-
-            <form onSubmit={handleSignup} className="space-y-4">
-              <div>
-                <label className="block text-[10px] font-bold text-[#9098A8] uppercase tracking-wider mb-1.5">
-                  이메일
-                </label>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                  placeholder="you@example.com"
-                  className="w-full bg-white/[0.05] border border-white/[0.08] rounded-xl px-4 py-3 text-sm text-[#E0E0E0] placeholder-[#5C6478] outline-none focus:border-[#5EBFB5]/50 focus:ring-1 focus:ring-[#5EBFB5]/20 transition-colors"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold text-[#9098A8] uppercase tracking-wider mb-1.5">
-                  비밀번호 <span className="text-[#5C6478] normal-case font-normal">(6자 이상)</span>
-                </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                  placeholder="••••••••"
-                  className="w-full bg-white/[0.05] border border-white/[0.08] rounded-xl px-4 py-3 text-sm text-[#E0E0E0] placeholder-[#5C6478] outline-none focus:border-[#5EBFB5]/50 focus:ring-1 focus:ring-[#5EBFB5]/20 transition-colors"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold text-[#9098A8] uppercase tracking-wider mb-1.5">
-                  비밀번호 확인
-                </label>
-                <input
-                  type="password"
-                  value={confirm}
-                  onChange={(e) => setConfirm(e.target.value)}
-                  required
-                  placeholder="••••••••"
-                  className={`w-full bg-white/[0.05] border rounded-xl px-4 py-3 text-sm text-[#E0E0E0] placeholder-[#5C6478] outline-none transition-colors ${
-                    confirm && confirm !== password
-                      ? "border-red-500/40 focus:border-red-500/60"
-                      : "border-white/[0.08] focus:border-[#5EBFB5]/50 focus:ring-1 focus:ring-[#5EBFB5]/20"
-                  }`}
-                />
-                {confirm && confirm !== password && (
-                  <p className="text-[11px] text-red-400 mt-1">비밀번호가 일치하지 않습니다.</p>
-                )}
-              </div>
-
-              {error && (
-                <div className="bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">
-                  <p className="text-[12px] text-red-400">{error}</p>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading || (confirm.length > 0 && confirm !== password)}
-                className="w-full py-3 rounded-xl bg-[#5EBFB5] text-[#12141C] font-black text-sm tracking-wide hover:bg-[#4DAOA0] transition-colors disabled:opacity-50 disabled:cursor-not-allowed mt-2"
-              >
-                {loading ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <span className="w-4 h-4 rounded-full border-2 border-[#12141C] border-t-transparent animate-spin" />
-                    가입 중...
-                  </span>
-                ) : "가입하기"}
-              </button>
-            </form>
-          </>
-        )}
-      </div>
-
-      {!success && (
-        <p className="text-center text-[12px] text-[#5C6478] mt-6">
-          이미 계정이 있으신가요?{" "}
-          <Link href="/login" className="text-[#5EBFB5] font-bold hover:underline">
-            로그인
+  if (success) {
+    return (
+      <>
+        <h1 className="mt-8 text-[15px] font-semibold">인증 메일을 보냈습니다</h1>
+        <p className="mt-3 text-[14px] leading-[1.7] text-fg-2">
+          <span className="text-accent-ink">{email}</span>으로 보낸 인증 링크를 누르면 로그인할 수 있습니다.
+        </p>
+        <p className="mt-6 text-center text-[13px]">
+          <Link href="/login" className="text-accent-ink">
+            로그인 페이지로
           </Link>
         </p>
-      )}
-    </div>
+      </>
+    );
+  }
+
+  // 오류는 한 줄 — 제출 오류가 없으면 비밀번호 확인 불일치를 바로 보여 준다
+  const shownError = error || (mismatch ? "비밀번호가 일치하지 않습니다." : "");
+
+  return (
+    <>
+      <h1 className="mt-8 text-[15px] font-semibold">회원가입</h1>
+      <form onSubmit={handleSignup} className="mt-4 flex flex-col gap-3">
+        <Field label="이메일" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" placeholder="you@example.com" />
+        <Field label="비밀번호" hint="(6자 이상)" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password" />
+        <Field label="비밀번호 확인" type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required autoComplete="new-password" />
+        {shownError && <p role="alert" className="text-[13px] text-danger">{shownError}</p>}
+        <Button type="submit" variant="primary" disabled={loading || mismatch} className="w-full h-10 mt-1 text-[14px]">
+          {loading ? "가입 중…" : "가입하기"}
+        </Button>
+      </form>
+      <p className="mt-6 text-center text-[13px] text-fg-3">
+        이미 계정이 있으신가요?{" "}
+        <Link href="/login" className="text-accent-ink">
+          로그인
+        </Link>
+      </p>
+    </>
   );
 }

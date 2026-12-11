@@ -2,23 +2,24 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
+import { ThemeProvider } from "next-themes";
 import { AuthProvider } from "@/contexts/AuthContext";
-import NaverMapProvider from "@/components/NaverMapProvider";
 
 export default function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(() => new QueryClient({
     defaultOptions: {
-      queries: { staleTime: 1000 * 60 * 5 },
+      // retry 기본값(3회)이면 서버가 한도·과부하로 거절(429·503)할 때 조회가 몇 초 안에 4배로 늘어난다 — 한 번만 다시 시도한다
+      queries: { staleTime: 1000 * 60 * 5, retry: 1 },
     },
   }));
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <NaverMapProvider>
+    <ThemeProvider attribute="class" defaultTheme="dark" enableSystem={false} disableTransitionOnChange={false}>
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
           {children}
-        </NaverMapProvider>
-      </AuthProvider>
-    </QueryClientProvider>
+        </AuthProvider>
+      </QueryClientProvider>
+    </ThemeProvider>
   );
 }

@@ -1,18 +1,20 @@
 "use client";
+// Reflection 보드 — 그날 실제 일정(왼쪽)을 이상적인 순서(오른쪽)로 끌어 놓거나 → 로 옮기고, 그 순서를 Ghost Block 선호로 학습시킨다
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import {
   DndContext,
-  DragEndEvent,
   DragOverlay,
-  DragStartEvent,
   KeyboardSensor,
   PointerSensor,
-  closestCenter,
+  rectIntersection,
+  useDndContext,
   useDraggable,
   useDroppable,
   useSensor,
   useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
 } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -22,240 +24,231 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { GripVertical, X, Brain, ArrowRight, Clock } from "lucide-react";
-import { authFetch } from "@/lib/authFetch";
-import DateSelector from "@/components/DateSelector";
-
-const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import Button from "@/components/ui/Button";
+import { authFetch, API_BASE } from "@/lib/authFetch";
+import { useDate } from "@/contexts/DateContext";
+import { durLabel, fmtHour, satColor } from "@/lib/schedule";
 
 interface Schedule {
   id: string;
   title: string;
   hour: number;
   duration: number;
-  category?: string;
+  category: string;
   rating?: number;
-  timeStr: string;
 }
 
-const mapDb = (item: any): Schedule => ({
+// GET /api/schedules 응답 행(snake_case) 중 보드가 쓰는 필드
+interface DbSchedule {
+  id: string | number;
+  title: string;
+  hour: number;
+  duration: number;
+  category?: string | null;
+  rating?: number | null;
+}
+
+const mapDb = (item: DbSchedule): Schedule => ({
   id:       String(item.id),
   title:    item.title,
   hour:     item.hour,
   duration: item.duration,
   category: item.category ?? "",
   rating:   item.rating ?? undefined,
-  timeStr:  item.time_str ?? "",
 });
 
-// ── 드래그 오버레이용 카드 (정적) ─────────────────────────────────
-function GhostCard({ schedule }: { schedule: Schedule }) {
+/** "08:30–09:00 · 업무 · 30분" */
+const meta = (s: Schedule) =>
+  [`${fmtHour(s.hour)}–${fmtHour(s.hour + s.duration)}`, s.category, durLabel(s.duration)].filter(Boolean).join(" · ");
+
+const CARD = "flex items-center gap-3 px-3.5 py-3 rounded-lg bg-raised border";
+// 카드 안 버튼을 누를 때 카드 끌기가 시작되지 않게 — 버튼의 Enter·Space가 카드로 올라가면 키보드 끌기가 켜지고 클릭이 막힌다
+const stopDrag = { onPointerDown: (e: PointerEvent) => e.stopPropagation(), onKeyDown: (e: KeyboardEvent) => e.stopPropagation() };
+
+function Grip() {
   return (
-    <div className="flex items-center gap-3 px-4 py-3 rounded-2xl border bg-[#5EBFB5]/[0.12] border-[#5EBFB5]/40 shadow-2xl select-none rotate-1 scale-105">
-      <GripVertical size={14} className="text-[#5EBFB5]/60 shrink-0" />
-      <div className="w-0.5 h-7 rounded-full bg-[#5EBFB5]/60 shrink-0" />
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-bold truncate text-[#E0E0E0]">{schedule.title}</p>
-        <p className="text-[10px] text-[#5C6478] truncate mt-0.5">
-          {schedule.timeStr}{schedule.category ? ` · ${schedule.category}` : ""}
-        </p>
-      </div>
-      {schedule.rating !== undefined && schedule.rating > 0 && (
-        <span className="text-[9px] font-black text-amber-400 bg-amber-400/10 px-1.5 py-0.5 rounded-full shrink-0">
-          ★ {schedule.rating.toFixed(1)}
-        </span>
-      )}
+    <span aria-hidden="true" className="flex-none grid grid-cols-[3px_3px] gap-[3px]">
+      {Array.from({ length: 6 }, (_, i) => <span key={i} className="size-[3px] bg-fg-4" />)}
+    </span>
+  );
+}
+
+function Index({ n }: { n: number }) {
+  return (
+    <span className="flex-none size-[26px] rounded-full border border-accent-line flex items-center justify-center text-[13px] font-semibold text-accent-ink tabular-nums">
+      {n}
+    </span>
+  );
+}
+
+function Body({ title, sub }: { title: string; sub: string }) {
+  return (
+    <span className="flex-1 min-w-0">
+      <span className="block truncate text-[15px] font-medium text-fg">{title}</span>
+      <span className="block mt-0.5 text-[13px] text-fg-4 tabular-nums">{sub}</span>
+    </span>
+  );
+}
+
+function Head({ title, count }: { title: string; count: number | null }) {
+  return (
+    <div className="flex justify-between items-baseline pb-3 border-b border-line">
+      <h2 className="text-[15px] font-semibold">{title}</h2>
+      {count != null && <span className="text-[13px] text-fg-4 tabular-nums">{count}건</span>}
     </div>
   );
 }
 
-// ── 좌측: 소스 카드 (useDraggable, 카드 전체가 드래그 표면) ───────
-function DraggableSourceCard({
-  schedule,
-  isMovedToIdeal,
-}: {
-  schedule: Schedule;
-  isMovedToIdeal: boolean;
-}) {
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: `source-${schedule.id}`,
-    disabled: isMovedToIdeal,
-  });
-
+// ── 왼쪽: 실제 하루 카드 ─────────────────────────────────────────
+function SourceCard({ s, placed, onAdd }: { s: Schedule; placed: boolean; onAdd: () => void }) {
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: `source-${s.id}`, disabled: placed });
   return (
     <div
       ref={setNodeRef}
       {...attributes}
       {...listeners}
-      style={{ opacity: isDragging ? 0.15 : 1, touchAction: "none" }}
-      className={`
-        flex items-center gap-3 px-4 py-3 rounded-2xl border transition-all select-none
-        ${isMovedToIdeal
-          ? "bg-white/[0.02] border-white/[0.04] opacity-35 cursor-default"
-          : "bg-[#1A1D28]/80 border-white/[0.09] cursor-grab active:cursor-grabbing hover:border-white/[0.16] hover:bg-[#1A1D28]"
-        }
-      `}
+      className={`${CARD} flex-none border-line touch-none transition-opacity duration-160 ${
+        placed ? "opacity-45 cursor-default" : isDragging ? "opacity-45 cursor-grabbing" : "cursor-grab"
+      }`}
     >
-      <GripVertical size={14} className={`shrink-0 ${isMovedToIdeal ? "text-[#2A2E3E]" : "text-[#3A3F52]"}`} />
-      <div className={`w-0.5 h-7 rounded-full shrink-0 ${isMovedToIdeal ? "bg-white/[0.06]" : "bg-[#5EBFB5]/30"}`} />
-      <div className="flex-1 min-w-0">
-        <p className={`text-sm font-bold truncate ${isMovedToIdeal ? "text-[#3A3F52]" : "text-[#9098A8]"}`}>
-          {schedule.title}
-        </p>
-        <p className="text-[10px] text-[#3A3F52] truncate mt-0.5">
-          {schedule.timeStr}
-          {schedule.category ? ` · ${schedule.category}` : ""}
-          {schedule.duration ? ` · ${schedule.duration}h` : ""}
-        </p>
-      </div>
-      {!isMovedToIdeal && schedule.rating !== undefined && schedule.rating > 0 && (
-        <span className="text-[9px] font-black text-amber-400 bg-amber-400/10 px-1.5 py-0.5 rounded-full shrink-0">
-          ★ {schedule.rating.toFixed(1)}
-        </span>
-      )}
-      {isMovedToIdeal && (
-        <span className="text-[9px] font-bold text-[#2A2E3E] shrink-0">배치됨</span>
+      <Grip />
+      <Body title={s.title} sub={meta(s)} />
+      {placed ? (
+        <span className="text-[13px] text-fg-4">배치됨</span>
+      ) : (
+        <>
+          {s.rating != null && s.rating > 0 && (
+            <span className="flex items-center gap-1.5 text-[13px] text-fg-2 tabular-nums">
+              <span aria-hidden="true" className="size-[9px] rounded-full" style={{ background: satColor(s.rating) }} />
+              {s.rating.toFixed(1)}
+            </span>
+          )}
+          <button
+            type="button"
+            title="이상적 순서 끝에 추가"
+            aria-label={`${s.title} 이상적 순서 끝에 추가`}
+            {...stopDrag}
+            // 옮기면 이 버튼이 사라지므로 포커스를 카드에 남긴다 — 키보드로 다음 카드를 이어서 옮길 수 있게
+            onClick={(e) => { const card = e.currentTarget.parentElement; onAdd(); card?.focus(); }}
+            className="flex-none size-[30px] rounded-md border border-line-strong text-[15px] text-fg-2 hover:bg-hover transition-colors duration-150"
+          >
+            →
+          </button>
+        </>
       )}
     </div>
   );
 }
 
-// ── 우측: 정렬 카드 (useSortable, 카드 전체가 드래그 표면) ─────────
-function SortableIdealCard({
-  schedule,
-  position,
-  onRemove,
-}: {
-  schedule: Schedule;
-  position: number;
+// ── 오른쪽: 이상적인 순서 카드 ───────────────────────────────────
+function IdealCard({ s, index, onUp, onDown, onRemove }: {
+  s: Schedule;
+  index: number;
+  onUp: () => void;
+  onDown: () => void;
   onRemove: () => void;
 }) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: `ideal-${schedule.id}` });
-
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `ideal-${s.id}` });
+  const actions: [string, string, () => void][] = [["↑", "위로", onUp], ["↓", "아래로", onDown], ["✕", "빼기", onRemove]];
   return (
     <div
       ref={setNodeRef}
-      style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
-        opacity: isDragging ? 0.2 : 1,
-        touchAction: "none",
-      }}
       {...attributes}
       {...listeners}
-      className="flex items-center gap-3 px-4 py-3 rounded-2xl border transition-colors select-none bg-[#5EBFB5]/[0.08] border-[#5EBFB5]/25 cursor-grab active:cursor-grabbing"
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={`${CARD} flex-none border-accent-line cursor-grab touch-none ${isDragging ? "opacity-40" : ""}`}
     >
-      {/* 순서 번호 배지 */}
-      <div className="w-5 h-5 rounded-full bg-[#5EBFB5]/20 border border-[#5EBFB5]/40 flex items-center justify-center shrink-0">
-        <span className="text-[9px] font-black text-[#5EBFB5]">{position + 1}</span>
-      </div>
-      <div className="w-0.5 h-7 rounded-full bg-[#5EBFB5]/60 shrink-0" />
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-bold truncate text-[#E0E0E0]">{schedule.title}</p>
-        <p className="text-[10px] text-[#5C6478] truncate mt-0.5">
-          {schedule.timeStr}
-          {schedule.category ? ` · ${schedule.category}` : ""}
-          {schedule.duration ? ` · ${schedule.duration}h` : ""}
-        </p>
-      </div>
-      {schedule.rating !== undefined && schedule.rating > 0 && (
-        <span className="text-[9px] font-black text-amber-400 bg-amber-400/10 px-1.5 py-0.5 rounded-full shrink-0">
-          ★ {schedule.rating.toFixed(1)}
-        </span>
-      )}
-      {/* 제거 버튼 — stopPropagation으로 드래그 이벤트와 분리 */}
-      <button
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => { e.stopPropagation(); onRemove(); }}
-        className="text-[#3A3F52] hover:text-white/70 transition-colors shrink-0 z-10"
-      >
-        <X size={13} />
-      </button>
+      <Index n={index + 1} />
+      <Body title={s.title} sub={`원래 ${fmtHour(s.hour)}`} />
+      <span className="flex gap-0.5">
+        {actions.map(([icon, label, run]) => (
+          <button
+            key={label}
+            type="button"
+            title={label}
+            aria-label={`${s.title} ${label}`}
+            {...stopDrag}
+            onClick={run}
+            className="size-7 rounded-md text-[14px] text-fg-3 hover:bg-hover transition-colors duration-150"
+          >
+            {icon}
+          </button>
+        ))}
+      </span>
     </div>
   );
 }
 
-// ── 우측 드롭존 ───────────────────────────────────────────────────
-function IdealDropzone({
-  idealSchedules,
-  onRemove,
-}: {
-  idealSchedules: Schedule[];
-  onRemove: (id: string) => void;
-}) {
-  const { setNodeRef, isOver } = useDroppable({ id: "ideal-dropzone" });
-
+// ── 오른쪽 놓는 자리 — 끄는 중 이 자리(또는 안의 카드) 위에 오면 강조 ──
+function IdealZone({ empty, children }: { empty: boolean; children: ReactNode }) {
+  const { setNodeRef } = useDroppable({ id: "ideal-dropzone" });
+  const { active, over } = useDndContext();
+  const hot = !!active && !!over && (over.id === "ideal-dropzone" || String(over.id).startsWith("ideal-"));
   return (
     <div
       ref={setNodeRef}
-      className={`
-        h-full rounded-xl border-2 border-dashed transition-all
-        ${isOver
-          ? "border-[#5EBFB5]/50 bg-[#5EBFB5]/[0.04]"
-          : "border-white/[0.06]"}
-      `}
+      className={`flex-1 min-h-0 overflow-y-auto my-3 p-2.5 flex flex-col gap-2 border border-dashed rounded-[10px] transition-[background-color,border-color] duration-160 ${
+        hot ? "border-accent bg-accent-tint" : "border-line-strong"
+      }`}
     >
-      <SortableContext
-        items={idealSchedules.map((s) => `ideal-${s.id}`)}
-        strategy={verticalListSortingStrategy}
-      >
-        {idealSchedules.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-6">
-            <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center transition-all ${
-              isOver ? "bg-[#5EBFB5]/10 border-[#5EBFB5]/30" : "bg-white/[0.03] border-white/[0.06]"
-            }`}>
-              <ArrowRight size={20} className={isOver ? "text-[#5EBFB5]" : "text-[#3A3F52]"} />
-            </div>
-            <p className={`text-sm font-bold transition-colors ${isOver ? "text-[#5EBFB5]" : "text-[#3A3F52]"}`}>
-              {isOver ? "여기에 놓으세요" : "좌측 블록을 여기로"}
-            </p>
-            <p className="text-[10px] text-[#2A2E3E]">
-              드래그해서 이상적인 순서를 완성하세요
-            </p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2 p-2">
-            {idealSchedules.map((s, idx) => (
-              <SortableIdealCard
-                key={s.id}
-                schedule={s}
-                position={idx}
-                onRemove={() => onRemove(s.id)}
-              />
-            ))}
-          </div>
-        )}
-      </SortableContext>
+      {empty ? (
+        <div className="flex-1 flex items-center justify-center">
+          <p className="text-center text-[14px] leading-[1.7] text-fg-3">
+            왼쪽 일정을 이곳으로 끌어 오거나 → 를 누르세요.
+            <br />
+            위에서부터 하루를 보내고 싶은 순서대로 쌓입니다.
+          </p>
+        </div>
+      ) : (
+        children
+      )}
     </div>
   );
 }
 
-// ── 메인 컴포넌트 ─────────────────────────────────────────────────
-export default function ResequenceBoard({ date: initialDate }: { date: string }) {
-  const [date,            setDate]            = useState(initialDate);
-  const [sourceSchedules, setSourceSchedules] = useState<Schedule[]>([]);
-  const [idealSchedules,  setIdealSchedules]  = useState<Schedule[]>([]);
-  const [activeId,        setActiveId]        = useState<string | null>(null);
-  const [isLoading,       setIsLoading]       = useState(true);
-  const [isSaving,        setIsSaving]        = useState(false);
-  const [saveResult,      setSaveResult]      = useState<"idle" | "saved" | "error">("idle");
+// ── 메인 ─────────────────────────────────────────────────────────
+export default function ResequenceBoard({ date: initialDate }: { date?: string }) {
+  // 날짜 출처는 헤더와 같은 DateContext 하나 — 보드 로컬 state·서버 UTC 기본값과 어긋나던 문제 수정
+  const { selectedDate: date, setSelectedDate } = useDate();
+  const [source, setSource] = useState<Schedule[]>([]);
+  const [ideal, setIdeal] = useState<Schedule[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [learn, setLearn] = useState<"idle" | "busy" | "done" | "error">("idle");
+
+  // ?date= 로 들어오면 마운트 시 한 번 전역 날짜로 반영 — 형식이 잘못된 URL 값이 헤더·캘린더까지 퍼지지 않도록 검증
+  useEffect(() => {
+    if (typeof initialDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)
+        && !Number.isNaN(new Date(`${initialDate}T00:00:00`).getTime())) {
+      setSelectedDate(initialDate);
+    }
+  }, [initialDate, setSelectedDate]);
 
   useEffect(() => {
-    setIsLoading(true);
-    setIdealSchedules([]);
-    setSaveResult("idle");
-    authFetch(`${API}/api/schedules?date=${date}`)
-      .then((r) => r.json())
-      .then((data: any[]) => setSourceSchedules(data.map(mapDb).sort((a, b) => a.hour - b.hour)))
-      .catch(console.error)
-      .finally(() => setIsLoading(false));
+    // 실패·늦게 온 이전 날짜 응답이 새 날짜 화면에 남지 않도록 비우고, 현재 date 응답만 반영
+    let ignore = false;
+    setLoading(true);
+    setFailed(false);
+    setSource([]);
+    setIdeal([]);
+    setLearn("idle");
+    authFetch(`${API_BASE}/api/schedules?date=${date}`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`일정 조회 실패 (${r.status})`);
+        return r.json();
+      })
+      .then((data: DbSchedule[]) => {
+        if (!ignore) setSource(data.map(mapDb).sort((a, b) => a.hour - b.hour));
+      })
+      .catch((e) => {
+        console.error(e);
+        if (!ignore) setFailed(true);
+      })
+      .finally(() => {
+        if (!ignore) setLoading(false);
+      });
+    return () => { ignore = true; };
   }, [date]);
 
   const sensors = useSensors(
@@ -263,181 +256,138 @@ export default function ResequenceBoard({ date: initialDate }: { date: string })
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const activeSchedule = activeId
-    ? sourceSchedules.find(
-        (s) => `source-${s.id}` === activeId || `ideal-${s.id}` === activeId,
-      ) ?? null
-    : null;
+  // 순서가 실제로 바뀔 때만 학습 상태를 처음으로 — 학습 뒤 순서를 바꾸면 버튼이 다시 켜진다
+  const changeIdeal = (next: Schedule[]) => {
+    setIdeal(next);
+    setLearn("idle");
+  };
+  const add = (s: Schedule, at = ideal.length) => {
+    if (ideal.some((i) => i.id === s.id)) return;
+    changeIdeal([...ideal.slice(0, at), s, ...ideal.slice(at)]);
+  };
+  const move = (from: number, to: number) => {
+    if (to < 0 || to >= ideal.length) return;
+    changeIdeal(arrayMove(ideal, from, to));
+  };
 
-  const handleDragStart = useCallback(({ active }: DragStartEvent) => {
-    setActiveId(String(active.id));
-    setSaveResult("idle");
-  }, []);
+  const handleDragStart = ({ active }: DragStartEvent) => setActiveId(String(active.id));
 
-  const handleDragEnd = useCallback(
-    ({ active, over }: DragEndEvent) => {
-      setActiveId(null);
-      if (!over) return;
+  const handleDragEnd = ({ active, over }: DragEndEvent) => {
+    setActiveId(null);
+    if (!over) return;
+    const activeStr = String(active.id);
+    const overStr = String(over.id);
+    const overIdx = ideal.findIndex((s) => `ideal-${s.id}` === overStr);
 
-      const activeStr = String(active.id);
-      const overStr   = String(over.id);
+    if (activeStr.startsWith("source-")) {
+      const item = source.find((s) => `source-${s.id}` === activeStr);
+      // 놓는 자리 빈 곳이면 끝에, 오른쪽 카드 위면 그 자리에 끼운다
+      if (item && (overStr === "ideal-dropzone" || overIdx !== -1)) add(item, overIdx === -1 ? ideal.length : overIdx);
+    } else if (activeStr !== overStr) {
+      const oldIdx = ideal.findIndex((s) => `ideal-${s.id}` === activeStr);
+      // 놓는 자리 빈 영역(마지막 카드 아래)에 놓으면 맨 끝으로
+      const newIdx = overStr === "ideal-dropzone" ? ideal.length - 1 : overIdx;
+      if (oldIdx !== -1 && newIdx !== -1 && oldIdx !== newIdx) move(oldIdx, newIdx);
+    }
+  };
 
-      if (activeStr.startsWith("source-")) {
-        // 좌 → 우
-        const scheduleId = activeStr.slice("source-".length);
-        if (idealSchedules.find((s) => s.id === scheduleId)) return;
-        const item = sourceSchedules.find((s) => s.id === scheduleId);
-        if (!item) return;
-
-        setIdealSchedules((prev) => {
-          if (overStr === "ideal-dropzone") return [...prev, item];
-          const overScheduleId = overStr.startsWith("ideal-") ? overStr.slice("ideal-".length) : null;
-          const overIdx = overScheduleId ? prev.findIndex((s) => s.id === overScheduleId) : -1;
-          if (overIdx === -1) return [...prev, item];
-          const next = [...prev];
-          next.splice(overIdx, 0, item);
-          return next;
-        });
-      } else if (activeStr.startsWith("ideal-")) {
-        // 우 → 우 재정렬
-        if (activeStr === overStr) return;
-        if (!overStr.startsWith("ideal-")) return;
-        setIdealSchedules((prev) => {
-          const oldIdx = prev.findIndex((s) => `ideal-${s.id}` === activeStr);
-          const newIdx = prev.findIndex((s) => `ideal-${s.id}` === overStr);
-          if (oldIdx === -1 || newIdx === -1) return prev;
-          return arrayMove(prev, oldIdx, newIdx);
-        });
-      }
-    },
-    [sourceSchedules, idealSchedules],
-  );
-
-  const handleRemove = useCallback((id: string) => {
-    setIdealSchedules((prev) => prev.filter((s) => s.id !== id));
-  }, []);
-
-  const handleLearn = useCallback(async () => {
-    if (isSaving || idealSchedules.length === 0) return;
-    setIsSaving(true);
-    setSaveResult("idle");
+  const handleLearn = async () => {
+    if (ideal.length < 2 || learn === "busy" || learn === "done") return;
+    setLearn("busy");
     try {
-      const res = await authFetch(`${API}/api/resequence/learn`, {
+      const res = await authFetch(`${API_BASE}/api/resequence/learn`, {
         method:  "POST",
         headers: { "Content-Type": "application/json" },
         body:    JSON.stringify({
           date,
-          ideal_sequence: idealSchedules.map((s, idx) => ({ id: s.id, position: idx })),
+          ideal_sequence: ideal.map((s, idx) => ({ id: s.id, position: idx })),
         }),
       });
-      setSaveResult(res.ok ? "saved" : "error");
+      // 학습 중에 순서를 바꿨으면(idle) 그 결과로 덮지 않는다
+      setLearn((cur) => (cur === "busy" ? (res.ok ? "done" : "error") : cur));
     } catch {
-      setSaveResult("error");
-    } finally {
-      setIsSaving(false);
+      setLearn((cur) => (cur === "busy" ? "error" : cur));
     }
-  }, [date, idealSchedules, isSaving]);
+  };
+
+  const placed = new Set(ideal.map((s) => s.id));
+  const active = activeId ? source.find((s) => `source-${s.id}` === activeId || `ideal-${s.id}` === activeId) ?? null : null;
+  const activeIdx = active && activeId?.startsWith("ideal-") ? ideal.indexOf(active) : -1;
+  const dayLabel = `${Number(date.slice(5, 7))}월 ${Number(date.slice(8, 10))}일`;
+
+  const msg =
+    learn === "done" ? "선호 순서를 저장했습니다. 다음 Ghost Block 제안부터 반영됩니다."
+    : learn === "error" ? "학습 데이터를 저장하지 못했습니다. 다시 눌러 주세요."
+    : ideal.length < 2 ? "두 개 이상 놓으면 학습시킬 수 있습니다."
+    : `${ideal.length}건을 이 순서로 학습합니다.`;
+  const msgColor = learn === "done" ? "text-accent-ink" : learn === "error" ? "text-danger" : "text-fg-3";
 
   return (
-    <div className="h-full flex flex-col gap-4">
-      {/* 날짜 선택기 */}
-      <div className="shrink-0 px-1">
-        <DateSelector selectedDate={date} onChange={setDate} isHeaderMode darkMode />
+    <DndContext
+      sensors={sensors}
+      collisionDetection={rectIntersection} // 겹칠 때만 over → 패널 밖에 놓으면 취소, 빈 영역은 놓는 자리
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      onDragCancel={() => setActiveId(null)}
+    >
+      <div className="h-full flex flex-col">
+        <div className="flex-1 min-h-0 grid grid-cols-2 gap-6">
+          <section className="min-h-0 flex flex-col">
+            <Head title="실제 하루" count={loading ? null : source.length} />
+            <div className="flex-1 min-h-0 overflow-y-auto py-3 flex flex-col gap-2">
+              {loading ? (
+                [0, 1, 2].map((i) => <div key={i} className="flex-none h-[62px] rounded-lg bg-raised" />)
+              ) : failed ? (
+                <p className="py-5 text-[14px] text-fg-3">일정을 불러오지 못했습니다.</p>
+              ) : source.length === 0 ? (
+                <p className="py-5 text-[14px] text-fg-3">{dayLabel}에 기록된 일정이 없습니다.</p>
+              ) : (
+                source.map((s) => <SourceCard key={s.id} s={s} placed={placed.has(s.id)} onAdd={() => add(s)} />)
+              )}
+            </div>
+          </section>
+
+          <section className="min-h-0 flex flex-col">
+            <Head title="이상적인 순서" count={ideal.length} />
+            <IdealZone empty={ideal.length === 0}>
+              <SortableContext items={ideal.map((s) => `ideal-${s.id}`)} strategy={verticalListSortingStrategy}>
+                {ideal.map((s, i) => (
+                  <IdealCard
+                    key={s.id}
+                    s={s}
+                    index={i}
+                    onUp={() => move(i, i - 1)}
+                    onDown={() => move(i, i + 1)}
+                    onRemove={() => changeIdeal(ideal.filter((x) => x.id !== s.id))}
+                  />
+                ))}
+              </SortableContext>
+            </IdealZone>
+          </section>
+        </div>
+
+        <div className="flex-none flex items-center gap-4 pt-3.5 pb-5 border-t border-line">
+          <span role="status" className={`text-[14px] ${msgColor}`}>{msg}</span>
+          <Button
+            variant="primary"
+            disabled={ideal.length < 2 || learn === "busy" || learn === "done"}
+            onClick={handleLearn}
+            className="ml-auto h-[38px] px-5 text-[14px]"
+          >
+            {learn === "busy" ? "학습 중…" : learn === "done" ? "학습 완료" : "이 순서로 학습시키기"}
+          </Button>
+        </div>
       </div>
 
-      {isLoading ? (
-        <div className="flex-1 flex items-center justify-center">
-          <div className="w-6 h-6 border-2 border-[#5EBFB5]/40 border-t-[#5EBFB5] rounded-full animate-spin" />
-        </div>
-      ) : sourceSchedules.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center">
-          <Clock size={28} className="text-[#3A3F52]" />
-          <p className="text-sm font-bold text-[#3A3F52]">{date}에 기록된 일정이 없습니다</p>
-        </div>
-      ) : (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragStart={handleDragStart}
-          onDragEnd={handleDragEnd}
-        >
-          <div className="flex-1 min-h-0 flex flex-col gap-4">
-            {/* 좌우 패널 */}
-            <div className="flex-1 min-h-0 flex gap-4">
-              {/* 좌측: 실제 하루 */}
-              <div className="flex-1 min-w-0 flex flex-col bg-[#1A1D28]/50 backdrop-blur-xl border border-white/[0.06] rounded-2xl overflow-hidden">
-                <div className="shrink-0 px-5 py-3.5 border-b border-white/[0.06] bg-[#1A1D28]/30 flex items-center gap-2.5">
-                  <div className="w-1.5 h-1.5 rounded-full bg-[#5C6478]" />
-                  <span className="text-[10px] font-bold text-[#5C6478] uppercase tracking-[0.2em]">실제 하루</span>
-                  <span className="text-[9px] font-black text-[#5C6478] bg-white/[0.05] px-2 py-0.5 rounded-full ml-auto">
-                    {sourceSchedules.length} blocks
-                  </span>
-                </div>
-                <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-2">
-                  {sourceSchedules.map((s) => (
-                    <DraggableSourceCard
-                      key={s.id}
-                      schedule={s}
-                      isMovedToIdeal={!!idealSchedules.find((i) => i.id === s.id)}
-                    />
-                  ))}
-                </div>
-              </div>
-
-              {/* 우측: 이상적 순서 */}
-              <div className="flex-1 min-w-0 flex flex-col bg-[#1A1D28]/50 backdrop-blur-xl border border-white/[0.06] rounded-2xl overflow-hidden">
-                <div className="shrink-0 px-5 py-3.5 border-b border-white/[0.06] bg-[#1A1D28]/30 flex items-center gap-2.5">
-                  <div className="w-1.5 h-1.5 rounded-full bg-[#5EBFB5]" />
-                  <span className="text-[10px] font-bold text-[#9098A8] uppercase tracking-[0.2em]">이상적 순서</span>
-                  {idealSchedules.length > 0 && (
-                    <span className="text-[9px] font-black text-[#5EBFB5] bg-[#5EBFB5]/10 px-2 py-0.5 rounded-full ml-auto">
-                      {idealSchedules.length} 배치됨
-                    </span>
-                  )}
-                </div>
-                <div className="flex-1 overflow-y-auto px-4 py-3">
-                  <IdealDropzone idealSchedules={idealSchedules} onRemove={handleRemove} />
-                </div>
-              </div>
-            </div>
-
-            {/* 하단 학습 버튼 */}
-            <div className="shrink-0 flex items-center gap-4">
-              <p className={`flex-1 text-[11px] font-bold transition-colors ${
-                saveResult === "saved" ? "text-[#5EBFB5]"
-                : saveResult === "error" ? "text-red-400"
-                : "text-[#3A3F52]"
-              }`}>
-                {saveResult === "saved" ? "✦ Ghost Engine이 대표님의 선호도를 학습했습니다"
-                : saveResult === "error" ? "저장에 실패했습니다. 다시 시도해 주세요."
-                : "좌측 블록을 우측으로 드래그한 뒤 학습시키기를 누르세요"}
-              </p>
-              <button
-                onClick={handleLearn}
-                disabled={idealSchedules.length === 0 || isSaving || saveResult === "saved"}
-                className={`
-                  flex items-center gap-2.5 px-6 py-2.5 rounded-2xl text-sm font-black transition-all shrink-0
-                  ${saveResult === "saved"
-                    ? "bg-[#5EBFB5]/15 text-[#5EBFB5] border border-[#5EBFB5]/25 cursor-default"
-                    : idealSchedules.length === 0 || isSaving
-                    ? "bg-white/[0.04] text-[#3A3F52] border border-white/[0.06] cursor-not-allowed"
-                    : "bg-[#5EBFB5] text-[#0D0F16] hover:bg-[#4AAAA0] active:scale-95 shadow-[0_0_20px_rgba(94,191,181,0.25)]"}
-                `}
-              >
-                {isSaving
-                  ? <div className="w-4 h-4 border-2 border-current/40 border-t-current rounded-full animate-spin" />
-                  : <Brain size={15} />
-                }
-                {isSaving ? "학습 중…" : saveResult === "saved" ? "학습 완료" : "재배치 완료 및 학습시키기"}
-              </button>
-            </div>
+      {/* 끄는 카드는 기울이지 않고 그림자만. 드롭 애니메이션은 왼쪽 원래 카드로 되돌아가 '거절'처럼 보여서 끔 */}
+      <DragOverlay dropAnimation={null}>
+        {active && (
+          <div className={`${CARD} shadow-pop cursor-grabbing ${activeIdx !== -1 ? "border-accent-line" : "border-line"}`}>
+            {activeIdx !== -1 ? <Index n={activeIdx + 1} /> : <Grip />}
+            <Body title={active.title} sub={activeIdx !== -1 ? `원래 ${fmtHour(active.hour)}` : meta(active)} />
           </div>
-
-          <DragOverlay dropAnimation={{ duration: 180, easing: "ease" }}>
-            {activeSchedule && <GhostCard schedule={activeSchedule} />}
-          </DragOverlay>
-        </DndContext>
-      )}
-    </div>
+        )}
+      </DragOverlay>
+    </DndContext>
   );
 }
